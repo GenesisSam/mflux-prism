@@ -106,7 +106,7 @@ class ImageGeneratorTestHelper:
             try:
                 import mlx.core as mx  # noqa: PLC0415
 
-                mx.metal.clear_cache()
+                mx.clear_cache()
             except (ImportError, AttributeError):
                 pass
 

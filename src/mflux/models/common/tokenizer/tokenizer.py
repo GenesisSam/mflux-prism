@@ -21,6 +21,8 @@ class Tokenizer(Protocol):
         **kwargs,
     ) -> TokenizerOutput: ...
 
+    def count_tokens(self, prompt: str | list[str]) -> int: ...
+
 
 class BaseTokenizer(ABC):
     def __init__(self, tokenizer: PreTrainedTokenizer, max_length: int = 512):
@@ -35,6 +37,11 @@ class BaseTokenizer(ABC):
         max_length: int | None = None,
         **kwargs,
     ) -> TokenizerOutput: ...
+
+    def count_tokens(self, prompt: str | list[str]) -> int:
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement count_tokens; only required for bucketed seq_len."
+        )
 
 
 class LanguageTokenizer(BaseTokenizer):
@@ -57,6 +64,49 @@ class LanguageTokenizer(BaseTokenizer):
         self.chat_template_kwargs = chat_template_kwargs or {}
         self.add_special_tokens = add_special_tokens
 
+    def _format_prompts(self, prompts: list[str]) -> list[str]:
+        if not (self.template or self.use_chat_template):
+            return prompts
+        formatted_prompts = []
+        for p in prompts:
+            if self.template:
+                formatted = self.template.format(p)
+            elif self.use_chat_template:
+                formatted = self.tokenizer.apply_chat_template(
+                    [{"role": "user", "content": p}],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    **self.chat_template_kwargs,
+                )
+            else:
+                formatted = p
+            formatted_prompts.append(formatted)
+        return formatted_prompts
+
+    def count_tokens(self, prompt: str | list[str]) -> int:
+        """Max true (unpadded, untruncated) token count across the batch.
+
+        Includes special tokens / chat template — same formatting path as tokenize().
+        """
+        if isinstance(prompt, str):
+            prompts = [prompt]
+        else:
+            prompts = list(prompt)
+        prompts = [p if p is not None else "" for p in prompts]
+        if all(p == "" for p in prompts):
+            return 0
+        prompts = self._format_prompts(prompts)
+        tokens = self.tokenizer(
+            prompts,
+            padding=False,
+            truncation=False,
+            add_special_tokens=self.add_special_tokens,
+            return_length=False,
+            return_overflowing_tokens=False,
+            return_tensors=None,
+        )
+        return max(len(ids) for ids in tokens["input_ids"])
+
     def tokenize(
         self,
         prompt: str | list[str],
@@ -78,22 +128,7 @@ class LanguageTokenizer(BaseTokenizer):
             attention_mask = mx.array(np.empty((batch_size, 0), dtype=np.int32))
             return TokenizerOutput(input_ids=input_ids, attention_mask=attention_mask)
 
-        if self.template or self.use_chat_template:
-            formatted_prompts = []
-            for p in prompts:
-                if self.template:
-                    formatted = self.template.format(p)
-                elif self.use_chat_template:
-                    formatted = self.tokenizer.apply_chat_template(
-                        [{"role": "user", "content": p}],
-                        tokenize=False,
-                        add_generation_prompt=True,
-                        **self.chat_template_kwargs,
-                    )
-                else:
-                    formatted = p
-                formatted_prompts.append(formatted)
-            prompts = formatted_prompts
+        prompts = self._format_prompts(prompts)
 
         tokens = self.tokenizer(
             prompts,

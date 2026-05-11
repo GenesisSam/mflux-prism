@@ -18,7 +18,31 @@ def main():
     parser.add_image_generator_arguments(supports_metadata_config=True, supports_dimension_scale_factor=True)
     parser.add_image_to_image_arguments(required=False)
     parser.add_output_arguments()
+    parser.add_argument(
+        "--klein-fast",
+        dest="use_klein_fast_transformer",
+        action="store_true",
+        help="Use the fused 25-block megakernel transformer in place of the stock Flux2Transformer.",
+    )
+    parser.add_argument(
+        "--klein-fast-precision",
+        dest="klein_fast_precision",
+        type=str,
+        choices=["bf16", "1bit", "2bit"],
+        default="bf16",
+        help="Megakernel transformer precision. Requires --klein-fast.",
+    )
+    parser.add_argument(
+        "--vae",
+        type=str,
+        choices=["full", "small"],
+        default="full",
+        help="VAE decoder variant. 'small' loads BFL's distilled FLUX.2-small-decoder for faster decode.",
+    )
     args = parser.parse_args()
+
+    if args.klein_fast_precision != "bf16" and not args.use_klein_fast_transformer:
+        parser.error("--klein-fast-precision requires --klein-fast.")
 
     if getattr(args, "negative_prompt", ""):
         parser.error("--negative-prompt is not supported for FLUX.2. Focus on describing what you want.")
@@ -38,6 +62,9 @@ def main():
         model_path=args.model_path,
         lora_paths=args.lora_paths,
         lora_scales=args.lora_scales,
+        use_klein_fast_transformer=args.use_klein_fast_transformer,
+        klein_fast_precision=args.klein_fast_precision,
+        vae_variant=args.vae,
     )
 
     memory_saver = CallbackManager.register_callbacks(

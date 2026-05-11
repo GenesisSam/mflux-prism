@@ -4,6 +4,17 @@ from mflux.models.common.tokenizer import Tokenizer
 from mflux.models.flux2.model.flux2_text_encoder.qwen3_text_encoder import Qwen3TextEncoder
 
 
+DEFAULT_SEQ_LEN_BUCKETS: tuple[int, ...] = (32, 64, 128, 256, 512)
+
+
+def _pick_bucket(true_len: int, buckets: tuple[int, ...], cap: int) -> int:
+    eligible = [b for b in buckets if b <= cap]
+    for b in sorted(eligible):
+        if b >= true_len:
+            return b
+    return cap
+
+
 class Flux2PromptEncoder:
     @staticmethod
     def encode_prompt(
@@ -13,6 +24,8 @@ class Flux2PromptEncoder:
         num_images_per_prompt: int = 1,
         max_sequence_length: int = 512,
         text_encoder_out_layers: tuple[int, ...] = (9, 18, 27),
+        bucketed: bool = False,
+        buckets: tuple[int, ...] = DEFAULT_SEQ_LEN_BUCKETS,
     ) -> tuple[mx.array, mx.array]:
         prompt_embeds = Flux2PromptEncoder._get_qwen3_prompt_embeds(
             prompt=prompt,
@@ -20,6 +33,8 @@ class Flux2PromptEncoder:
             text_encoder=text_encoder,
             max_sequence_length=max_sequence_length,
             hidden_state_layers=text_encoder_out_layers,
+            bucketed=bucketed,
+            buckets=buckets,
         )
         if num_images_per_prompt > 1:
             prompt_embeds = mx.repeat(prompt_embeds, num_images_per_prompt, axis=0)
@@ -33,8 +48,15 @@ class Flux2PromptEncoder:
         text_encoder: Qwen3TextEncoder,
         max_sequence_length: int,
         hidden_state_layers: tuple[int, ...],
+        bucketed: bool = False,
+        buckets: tuple[int, ...] = DEFAULT_SEQ_LEN_BUCKETS,
     ) -> mx.array:
-        tokens = tokenizer.tokenize(prompt=prompt, max_length=max_sequence_length)
+        if bucketed:
+            true_len = tokenizer.count_tokens(prompt)
+            effective_max = _pick_bucket(true_len, buckets, cap=max_sequence_length)
+        else:
+            effective_max = max_sequence_length
+        tokens = tokenizer.tokenize(prompt=prompt, max_length=effective_max)
         return text_encoder.get_prompt_embeds(
             input_ids=tokens.input_ids,
             attention_mask=tokens.attention_mask,

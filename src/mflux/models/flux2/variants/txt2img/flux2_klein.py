@@ -1,3 +1,4 @@
+import gc
 from pathlib import Path
 
 import mlx.core as mx
@@ -6,6 +7,7 @@ from mlx import nn
 from mflux.models.common.config.config import Config
 from mflux.models.common.config.model_config import ModelConfig
 from mflux.models.common.latent_creator.latent_creator import LatentCreator
+from mflux.models.common.vae.tiling_config import TilingConfig
 from mflux.models.common.weights.saving.model_saver import ModelSaver
 from mflux.models.flux2.flux2_initializer import Flux2Initializer
 from mflux.models.flux2.latent_creator.flux2_latent_creator import Flux2LatentCreator
@@ -33,6 +35,13 @@ class Flux2Klein(nn.Module):
         lora_paths: list[str] | None = None,
         lora_scales: list[float] | None = None,
         model_config: ModelConfig | None = None,
+        use_klein_fast_transformer: bool = False,
+        klein_fast_precision: str = "bf16",
+        vae_variant: str = "full",
+        tiling_config: TilingConfig | None = None,
+        evict_text_encoder: bool = True,
+        lazy_components: bool = False,
+        bucketed_seq_len: bool = True,
     ):
         super().__init__()
         Flux2Initializer.init(
@@ -42,6 +51,13 @@ class Flux2Klein(nn.Module):
             lora_paths=lora_paths,
             lora_scales=lora_scales,
             model_config=model_config or ModelConfig.flux2_klein_4b(),
+            use_klein_fast_transformer=use_klein_fast_transformer,
+            klein_fast_precision=klein_fast_precision,
+            vae_variant=vae_variant,
+            tiling_config=tiling_config,
+            evict_text_encoder=evict_text_encoder,
+            lazy_components=lazy_components,
+            bucketed_seq_len=bucketed_seq_len,
         )
 
     def generate_image(
@@ -55,6 +71,42 @@ class Flux2Klein(nn.Module):
         image_path: Path | str | None = None,
         image_strength: float | None = None,
         scheduler: str = "flow_match_euler_discrete",
+        max_sequence_length: int = 512,
+        evict_transformer: bool = False,
+    ) -> GeneratedImage:
+        should_evict = self._lazy_components or evict_transformer
+        if should_evict:
+            try:
+                return self._generate_image(
+                    seed=seed, prompt=prompt, num_inference_steps=num_inference_steps,
+                    height=height, width=width, guidance=guidance,
+                    image_path=image_path, image_strength=image_strength, scheduler=scheduler,
+                    max_sequence_length=max_sequence_length,
+                    skip_compile=True,
+                )
+            finally:
+                Flux2Initializer.evict_transformer_and_vae(self)
+        return self._generate_image(
+            seed=seed, prompt=prompt, num_inference_steps=num_inference_steps,
+            height=height, width=width, guidance=guidance,
+            image_path=image_path, image_strength=image_strength, scheduler=scheduler,
+            max_sequence_length=max_sequence_length,
+            skip_compile=False,
+        )
+
+    def _generate_image(
+        self,
+        seed: int,
+        prompt: str,
+        num_inference_steps: int,
+        height: int,
+        width: int,
+        guidance: float,
+        image_path: Path | str | None,
+        image_strength: float | None,
+        scheduler: str,
+        max_sequence_length: int,
+        skip_compile: bool,
     ) -> GeneratedImage:
         # 0. Create a new config based on the model type and input parameters
         config = Config(
@@ -67,12 +119,15 @@ class Flux2Klein(nn.Module):
             image_strength=image_strength,
             scheduler=scheduler,
         )
-        # 1. Encode prompt(s)
+        # 1. Encode prompt(s) — in lazy mode, TE is the only large component resident.
         prompt_embeds, text_ids, negative_prompt_embeds, negative_text_ids = self._encode_prompt_pair(
             prompt=prompt,
             negative_prompt=" ",
             guidance=guidance,
+            max_sequence_length=max_sequence_length,
         )
+        # Build T+V only after TE has evicted so peak memory stays sequential.
+        Flux2Initializer.load_transformer_and_vae(self)
 
         # 2. Prepare latents (txt2img or img2img)
         latents, latent_ids, latent_height, latent_width = self._prepare_generation_latents(
@@ -83,7 +138,7 @@ class Flux2Klein(nn.Module):
         # 3. Denoising loop
         ctx = self.callbacks.start(seed=seed, prompt=prompt, config=config)
         ctx.before_loop(latents)
-        predict = self._predict(self.transformer)
+        predict = self._predict(self.transformer, skip_compile=skip_compile)
         for t in config.time_steps:
             try:
                 # 3.t Predict the noise
@@ -115,7 +170,7 @@ class Flux2Klein(nn.Module):
 
         # 5. Decode latents
         packed_latents = latents.reshape(latents.shape[0], latent_height, latent_width, latents.shape[-1]).transpose(0, 3, 1, 2)  # fmt: off
-        decoded = self.vae.decode_packed_latents(packed_latents)
+        decoded = self.vae.decode_packed_latents(packed_latents, tiling_config=self.tiling_config)
         return ImageUtil.to_image(
             decoded_latents=decoded,
             config=config,
@@ -136,26 +191,50 @@ class Flux2Klein(nn.Module):
         prompt: str,
         negative_prompt: str | None,
         guidance: float,
+        max_sequence_length: int = 512,
     ) -> tuple[mx.array, mx.array, mx.array | None, mx.array | None]:
-        prompt_embeds, text_ids = Flux2PromptEncoder.encode_prompt(
-            prompt=prompt,
-            tokenizer=self.tokenizers["qwen3"],
-            text_encoder=self.text_encoder,
-            num_images_per_prompt=1,
-            max_sequence_length=512,
-            text_encoder_out_layers=(9, 18, 27),
-        )
-        negative_prompt_embeds = None
-        negative_text_ids = None
-        if guidance is not None and guidance > 1.0 and negative_prompt is not None:
-            negative_prompt_embeds, negative_text_ids = Flux2PromptEncoder.encode_prompt(
-                prompt=negative_prompt,
-                tokenizer=self.tokenizers["qwen3"],
-                text_encoder=self.text_encoder,
-                num_images_per_prompt=1,
-                max_sequence_length=512,
-                text_encoder_out_layers=(9, 18, 27),
-            )
+        pos_key = (prompt, max_sequence_length, self._bucketed_seq_len)
+        use_neg = guidance is not None and guidance > 1.0 and negative_prompt is not None
+        neg_key = (negative_prompt, max_sequence_length, self._bucketed_seq_len) if use_neg else None
+        cached_pos = self.prompt_cache.get(pos_key)
+        cached_neg = self.prompt_cache.get(neg_key) if neg_key is not None else None
+        need_pos = cached_pos is None
+        need_neg = use_neg and cached_neg is None
+        if need_pos or need_neg:
+            if self.text_encoder is None:
+                Flux2Initializer.reload_text_encoder(self)
+            if need_pos:
+                pe, ti = Flux2PromptEncoder.encode_prompt(
+                    prompt=prompt,
+                    tokenizer=self.tokenizers["qwen3"],
+                    text_encoder=self.text_encoder,
+                    num_images_per_prompt=1,
+                    max_sequence_length=max_sequence_length,
+                    text_encoder_out_layers=(9, 18, 27),
+                    bucketed=self._bucketed_seq_len,
+                )
+                mx.eval(pe, ti)
+                self.prompt_cache[pos_key] = (pe, ti)
+                cached_pos = (pe, ti)
+            if need_neg:
+                npe, nti = Flux2PromptEncoder.encode_prompt(
+                    prompt=negative_prompt,
+                    tokenizer=self.tokenizers["qwen3"],
+                    text_encoder=self.text_encoder,
+                    num_images_per_prompt=1,
+                    max_sequence_length=max_sequence_length,
+                    text_encoder_out_layers=(9, 18, 27),
+                    bucketed=self._bucketed_seq_len,
+                )
+                mx.eval(npe, nti)
+                self.prompt_cache[neg_key] = (npe, nti)
+                cached_neg = (npe, nti)
+            if self._evict_text_encoder:
+                self.text_encoder = None
+                gc.collect()
+                mx.clear_cache()
+        prompt_embeds, text_ids = cached_pos
+        negative_prompt_embeds, negative_text_ids = cached_neg if cached_neg is not None else (None, None)
         return prompt_embeds, text_ids, negative_prompt_embeds, negative_text_ids
 
     def _prepare_generation_latents(
@@ -244,8 +323,7 @@ class Flux2Klein(nn.Module):
             weight_definition=Flux2KleinWeightDefinition,
         )
 
-    @staticmethod
-    def _predict(transformer):
+    def _predict(self, transformer, skip_compile: bool = False):
         def predict(
             latents: mx.array,
             latent_ids: mx.array,
@@ -276,6 +354,10 @@ class Flux2Klein(nn.Module):
                 noise = negative_noise + guidance * (noise - negative_noise)
             return noise
 
-        if AppleSiliconUtil.is_m1_or_m2():
+        # When the transformer is rebuilt every call (lazy mode or per-call
+        # eviction), mx.compile would materialize its quantized weights as graph
+        # constants and accumulate across calls (~0.9 GB per rebuild) until pfun
+        # GC fires.
+        if skip_compile or AppleSiliconUtil.is_m1_or_m2():
             return predict
         return mx.compile(predict)
