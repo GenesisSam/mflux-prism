@@ -82,6 +82,10 @@ class Flux2KleinEdit(nn.Module):
             guidance=guidance,
         )
 
+        # Build transformer + VAE (lazy): needed for reference encoding (VAE),
+        # the denoise loop (transformer), and final decode (VAE).
+        Flux2Initializer.load_transformer_and_vae(self)
+
         # 2. Prepare latents
         latents, latent_ids, latent_height, latent_width = _Flux2KleinEditHelpers.prepare_generation_latents(
             seed=seed,
@@ -185,8 +189,12 @@ class Flux2KleinEdit(nn.Module):
             guidance: float,
             timestep: mx.array,
         ) -> mx.array:
-            hidden_states = mx.concatenate([latents, image_latents], axis=1)
-            img_ids = mx.concatenate([latent_ids, image_latent_ids], axis=1)
+            if image_latents is not None:
+                hidden_states = mx.concatenate([latents, image_latents], axis=1)
+                img_ids = mx.concatenate([latent_ids, image_latent_ids], axis=1)
+            else:
+                hidden_states = latents
+                img_ids = latent_ids
 
             noise = transformer(
                 hidden_states=hidden_states,
