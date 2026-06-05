@@ -28,6 +28,8 @@ class Flux2KleinEdit(nn.Module):
         lora_paths: list[str] | None = None,
         lora_scales: list[float] | None = None,
         model_config: ModelConfig | None = None,
+        use_klein_fast_transformer: bool = False,
+        klein_fast_precision: str = "bf16",
         evict_text_encoder: bool = True,
         lazy_components: bool = False,
     ):
@@ -39,6 +41,8 @@ class Flux2KleinEdit(nn.Module):
             lora_paths=lora_paths,
             lora_scales=lora_scales,
             model_config=model_config or ModelConfig.flux2_klein_4b(),
+            use_klein_fast_transformer=use_klein_fast_transformer,
+            klein_fast_precision=klein_fast_precision,
             evict_text_encoder=evict_text_encoder,
             lazy_components=lazy_components,
         )
